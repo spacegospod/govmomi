@@ -5,12 +5,14 @@
 package vcfsso
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
-	"strings"
 
 	"github.com/vmware/govmomi/vapi/authentication"
 	"github.com/vmware/govmomi/vapi/rest"
@@ -21,11 +23,14 @@ const (
 	tokenTypeSAML2         = "urn:ietf:params:oauth:token-type:saml2"
 	tokenTypeAccessToken   = "urn:ietf:params:oauth:token-type:access_token"
 	tokenTypeIDToken       = "urn:ietf:params:oauth:token-type:id_token"
+
+	samlAssertionNamespace = "urn:oasis:names:tc:SAML:2.0:assertion"
+	samlAssertionElement   = "Assertion"
 )
 
-func ExchangeSAML(ctx context.Context, rc *rest.Client, token *Token) (string, error) {
+func exchangeForSAML(ctx context.Context, rc *rest.Client, token *oauthToken) (string, int, error) {
 	if token == nil || token.AccessToken == "" {
-		return "", errors.New("no access token to exchange")
+		return "", 0, errors.New("no access token to exchange")
 	}
 
 	spec := authentication.TokenIssueSpec{
@@ -34,6 +39,7 @@ func ExchangeSAML(ctx context.Context, rc *rest.Client, token *Token) (string, e
 		SubjectToken:       token.AccessToken,
 		SubjectTokenType:   tokenTypeAccessToken,
 	}
+
 	if token.IDToken != "" {
 		spec.ActorToken = token.IDToken
 		spec.ActorTokenType = tokenTypeIDToken
@@ -43,30 +49,44 @@ func ExchangeSAML(ctx context.Context, rc *rest.Client, token *Token) (string, e
 
 	info, err := authentication.NewManager(rc).Issue(ctx, spec)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if info.IssuedTokenType != "" && info.IssuedTokenType != tokenTypeSAML2 {
-		return "", fmt.Errorf("token exchange issued %q, expected %q", info.IssuedTokenType, tokenTypeSAML2)
+		return "", 0, fmt.Errorf("token exchange issued %q, expected %q", info.IssuedTokenType, tokenTypeSAML2)
 	}
 
-	decoded, err := base64.StdEncoding.DecodeString(info.AccessToken)
+	assertion, err := extractRootElement(info.AccessToken)
 	if err != nil {
-		return "", fmt.Errorf("decoding SAML token: %w", err)
+		return "", 0, err
 	}
-
-	saml := stripXMLDeclaration(string(decoded))
-	if saml == "" {
-		return "", errors.New("token exchange returned an empty SAML token")
-	}
-	return saml, nil
+	return assertion, info.ExpiresIn, nil
 }
 
-func stripXMLDeclaration(doc string) string {
-	doc = strings.TrimSpace(doc)
-	if strings.HasPrefix(doc, "<?xml") {
-		if end := strings.Index(doc, "?>"); end >= 0 {
-			doc = strings.TrimSpace(doc[end+len("?>"):])
+// extractRootElement returns the root element's original bytes, as sts.Signer embeds the token verbatim and re-marshalling breaks its signature.
+func extractRootElement(accessToken string) (string, error) {
+	doc, err := base64.StdEncoding.DecodeString(accessToken)
+	if err != nil {
+		return "", fmt.Errorf("decoding base64: %w", err)
+	}
+
+	d := xml.NewDecoder(bytes.NewReader(doc))
+	for {
+		start := d.InputOffset()
+		tok, err := d.Token()
+		if err == io.EOF {
+			return "", errors.New("no root element")
+		}
+		if err != nil {
+			return "", err
+		}
+		if root, ok := tok.(xml.StartElement); ok {
+			if root.Name.Space != samlAssertionNamespace || root.Name.Local != samlAssertionElement {
+				return "", fmt.Errorf("root element is {%s}%s, expected a SAML 2.0 assertion", root.Name.Space, root.Name.Local)
+			}
+			if err := d.Skip(); err != nil {
+				return "", err
+			}
+			return string(doc[start:d.InputOffset()]), nil
 		}
 	}
-	return doc
 }

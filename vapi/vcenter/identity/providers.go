@@ -52,13 +52,3 @@ func (m *Manager) ListProviders(ctx context.Context) ([]ProviderSummary, error) 
 	var res []ProviderSummary
 	return res, m.Do(ctx, req, &res)
 }
-
-func DefaultVCFProvider(providers []ProviderSummary) *ProviderSummary {
-	for i := range providers {
-		p := &providers[i]
-		if p.IsDefault && p.FederationType == FederationTypeVMwareSSO {
-			return p
-		}
-	}
-	return nil
-}

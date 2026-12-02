@@ -5,220 +5,135 @@
 package vcfsso
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
-	"strings"
+	"sync"
+	"time"
 
+	"github.com/vmware/govmomi/session"
+	"github.com/vmware/govmomi/ssoadmin"
+	"github.com/vmware/govmomi/sts"
+	"github.com/vmware/govmomi/vapi/rest"
+	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/soap"
 )
 
-const (
-	DefaultTenant = "CUSTOMER"
-
-	grantTypeAPIToken = "urn:custom:vcf:params:oauth:grant-type:api-token"
-
-	maxErrorBody = 1024
-)
+const expiryMargin = 30 * time.Second
 
 type Client struct {
-	soap *soap.Client
+	apiToken       string
+	identityBroker string
+	tenant         string
+	now            func() time.Time
+
+	mu            sync.Mutex
+	tokenEndpoint string
+	access        *oauthToken
+	accessExpiry  time.Time
+	saml          string
+	samlExpiry    time.Time
 }
 
-func NewClient(c *soap.Client) *Client {
-	return &Client{soap: c}
+func NewClient(apiToken string) *Client {
+	return &Client{apiToken: apiToken, now: time.Now}
 }
 
-type Configuration struct {
-	Issuer                  string `json:"issuer,omitempty"`
-	TokenEndpoint           string `json:"token_endpoint"`
-	IWAAuthenticateEndpoint string `json:"iwa_authenticate_endpoint,omitempty"`
+func NewClientWithIdentityBroker(apiToken, host, tenant string) *Client {
+	c := NewClient(apiToken)
+	c.identityBroker = host
+	c.tenant = tenant
+	return c
 }
 
-type Token struct {
-	AccessToken string `json:"access_token"`
-	IDToken     string `json:"id_token,omitempty"`
-	TokenType   string `json:"token_type,omitempty"`
-	Scope       string `json:"scope,omitempty"`
-	ExpiresIn   int    `json:"expires_in,omitempty"`
-}
-
-type Error struct {
-	StatusCode  int    `json:"-"`
-	Code        string `json:"error"`
-	Description string `json:"error_description,omitempty"`
-	URI         string `json:"error_uri,omitempty"`
-}
-
-func (e *Error) Error() string {
-	msg := fmt.Sprintf("oauth2 error (HTTP %d): %s", e.StatusCode, e.Code)
-	if e.Description != "" {
-		msg += ": " + e.Description
-	}
-	if e.URI != "" {
-		msg += " (" + e.URI + ")"
-	}
-	return msg
-}
-
-func DiscoveryURL(host, tenant string) *url.URL {
-	if tenant == "" {
-		tenant = DefaultTenant
-	}
-	return &url.URL{
-		Scheme: "https",
-		Host:   host,
-		Path:   "/acs/t/" + tenant + "/.well-known/openid-configuration",
-	}
-}
-
-func (c *Client) Discover(ctx context.Context, discoveryURL *url.URL) (*Configuration, error) {
-	req, err := http.NewRequest(http.MethodGet, discoveryURL.String(), nil)
-	if err != nil {
-		return nil, err
-	}
-
-	var config Configuration
-	if err := c.do(ctx, req, &config); err != nil {
-		return nil, err
-	}
-	if config.TokenEndpoint == "" {
-		return nil, fmt.Errorf("%s: no token_endpoint in discovery document", discoveryURL)
-	}
-	return &config, nil
-}
-
-func (c *Client) IssueAPIToken(ctx context.Context, tokenEndpoint, apiToken string) (*Token, error) {
-	form := url.Values{
-		"grant_type": {grantTypeAPIToken},
-		"api_token":  {apiToken},
-	}
-
-	req, err := http.NewRequest(http.MethodPost, tokenEndpoint, strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	var token Token
-	if err := c.do(ctx, req, &token); err != nil {
-		return nil, err
-	}
-	if token.AccessToken == "" {
-		return nil, fmt.Errorf("%s: no access_token in response", tokenEndpoint)
-	}
-	return &token, nil
-}
-
-type overflowClaims struct {
-	Issuer   string `json:"iss"`
-	Overflow string `json:"ovl"`
-}
-
-func (c *Client) Expand(ctx context.Context, accessToken string) (string, error) {
-	claims, err := parseClaims(accessToken)
-	if err != nil {
-		return "", err
-	}
-	if claims.Overflow == "" {
-		return accessToken, nil
-	}
-
-	u, err := overflowURL(claims)
-	if err != nil {
-		return "", err
-	}
-
-	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-
-	var res struct {
-		Token string `json:"token"`
-	}
-	if err := c.do(ctx, req, &res); err != nil {
-		return "", err
-	}
-	if res.Token == "" {
-		return "", fmt.Errorf("%s: no token in response", u.Redacted())
-	}
-	return res.Token, nil
-}
-
-func parseClaims(jwt string) (*overflowClaims, error) {
-	parts := strings.Split(jwt, ".")
-	if len(parts) != 3 {
-		return nil, errors.New("access token is not a JWT")
-	}
-
-	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
-	if err != nil {
-		return nil, fmt.Errorf("decoding access token claims: %w", err)
-	}
-
-	var claims overflowClaims
-	if err := json.Unmarshal(payload, &claims); err != nil {
-		return nil, fmt.Errorf("decoding access token claims: %w", err)
-	}
-	return &claims, nil
-}
-
-func overflowURL(claims *overflowClaims) (*url.URL, error) {
-	u, err := url.Parse(claims.Overflow)
-	if err != nil {
-		return nil, fmt.Errorf("invalid ovl claim: %w", err)
-	}
-
-	issuer, err := url.Parse(claims.Issuer)
-	if err != nil || claims.Issuer == "" {
-		return nil, fmt.Errorf("invalid iss claim %q", claims.Issuer)
-	}
-
-	if u.Scheme != "https" || !sameHost(u, issuer) {
-		return nil, fmt.Errorf("ovl claim %q is not an https URL on issuer host %q", claims.Overflow, issuer.Host)
-	}
-
-	u.RawQuery = "format=jwt"
-	return u, nil
-}
-
-func sameHost(a, b *url.URL) bool {
-	return strings.EqualFold(a.Hostname(), b.Hostname()) && portOrDefault(a) == portOrDefault(b)
-}
-
-func portOrDefault(u *url.URL) string {
-	if p := u.Port(); p != "" {
-		return p
-	}
-	return "443"
-}
-
-func (c *Client) do(ctx context.Context, req *http.Request, dst any) error {
-	return c.soap.Do(ctx, req, func(res *http.Response) error {
-		if res.StatusCode == http.StatusOK {
-			return json.NewDecoder(res.Body).Decode(dst)
-		}
-		return responseError(req, res)
+func (c *Client) LoginVIM(ctx context.Context, vc *vim25.Client) error {
+	return c.login(ctx, vc.Client, func(signer *sts.Signer) error {
+		header := soap.Header{Security: signer}
+		return session.NewManager(vc).LoginByToken(vc.WithHeader(ctx, header))
 	})
 }
 
-func responseError(req *http.Request, res *http.Response) error {
-	body, _ := io.ReadAll(io.LimitReader(res.Body, maxErrorBody))
+func (c *Client) LoginREST(ctx context.Context, rc *rest.Client) error {
+	return c.login(ctx, rc.Client, func(signer *sts.Signer) error {
+		return rc.LoginByToken(rc.WithSigner(ctx, signer))
+	})
+}
 
-	oauthErr := Error{StatusCode: res.StatusCode}
-	if json.Unmarshal(body, &oauthErr) == nil && oauthErr.Code != "" {
-		return &oauthErr
+func (c *Client) LoginSSOAdmin(ctx context.Context, sc *ssoadmin.Client) error {
+	return c.login(ctx, sc.Client, func(signer *sts.Signer) error {
+		header := soap.Header{Security: signer}
+		return sc.Login(sc.WithHeader(ctx, header))
+	})
+}
+
+func (c *Client) login(ctx context.Context, sc *soap.Client, login func(*sts.Signer) error) error {
+	signer, err := c.createSigner(ctx, sc)
+	if err != nil {
+		return err
+	}
+	if err := login(signer); err != nil {
+		c.clearCache()
+		return err
+	}
+	return nil
+}
+
+func (c *Client) createSigner(ctx context.Context, sc *soap.Client) (*sts.Signer, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.saml != "" && c.now().Before(c.samlExpiry) {
+		return &sts.Signer{Token: c.saml}, nil
 	}
 
-	u := *req.URL
-	u.RawQuery = ""
-	return fmt.Errorf("%s %s: %s: %s", req.Method, u.Redacted(), res.Status, bytes.TrimSpace(body))
+	rc := &rest.Client{Client: sc.NewServiceClient(rest.Path, "")}
+
+	access, err := c.getAccessToken(ctx, sc, rc)
+	if err != nil {
+		return nil, err
+	}
+
+	issued := c.now()
+	saml, expiresIn, err := exchangeForSAML(ctx, rc, access)
+	if err != nil {
+		return nil, fmt.Errorf("saml exchange: %w", err)
+	}
+	c.saml, c.samlExpiry = saml, getExpirationTime(issued, expiresIn)
+	return &sts.Signer{Token: saml}, nil
+}
+
+func (c *Client) getAccessToken(ctx context.Context, sc *soap.Client, rc *rest.Client) (*oauthToken, error) {
+	if c.access != nil && c.now().Before(c.accessExpiry) {
+		return c.access, nil
+	}
+
+	if c.tokenEndpoint == "" {
+		endpoint, err := discoverTokenEndpoint(ctx, sc, rc, c.identityBroker, c.tenant)
+		if err != nil {
+			return nil, fmt.Errorf("discover: %w", err)
+		}
+		c.tokenEndpoint = endpoint
+	}
+
+	issued := c.now()
+	token, err := exchangeApiToken(ctx, sc, c.tokenEndpoint, c.apiToken)
+	if err != nil {
+		return nil, fmt.Errorf("api token: %w", err)
+	}
+	c.access, c.accessExpiry = token, getExpirationTime(issued, token.ExpiresIn)
+	return token, nil
+}
+
+func (c *Client) clearCache() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.access, c.accessExpiry = nil, time.Time{}
+	c.saml, c.samlExpiry = "", time.Time{}
+}
+
+func getExpirationTime(issued time.Time, expiresIn int) time.Time {
+	lifetime := time.Duration(expiresIn) * time.Second
+	if lifetime <= expiryMargin {
+		return time.Time{}
+	}
+	return issued.Add(lifetime - expiryMargin)
 }
