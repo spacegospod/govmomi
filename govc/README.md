@@ -120,6 +120,18 @@ variables. The following environment variables are used by `govc` to set default
 
 * `GOVC_PASSWORD`: Password to use if not specified in `GOVC_URL`.
 
+* `GOVC_API_TOKEN`: VCF SSO API token, or the path of a file containing it, to log in to vCenter.
+
+    When set, it is used instead of the username and password. The token is exchanged for a SAML
+    token through the VCF identity broker and vCenter, and the resulting sessions are cached like
+    any other govc session.
+
+* `GOVC_IDENTITY_BROKER`: `host[:port]` of the VCF identity broker to use with `GOVC_API_TOKEN`.
+    Defaults to the broker of vCenter's default VCF SSO identity provider.
+
+* `GOVC_IDENTITY_BROKER_TENANT`: Identity broker tenant to use with `GOVC_IDENTITY_BROKER`
+    (default `CUSTOMER`).
+
 * `GOVC_TLS_CA_CERTS`: Override system root certificate authorities.
 
     ```bash

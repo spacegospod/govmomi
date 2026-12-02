@@ -32,7 +32,15 @@ func NewTeeReader(rc io.ReadCloser, w io.Writer) io.ReadCloser {
 }
 
 var currentProvider Provider = nil
-var scrubPassword = regexp.MustCompile(`<password>(.*)</password>`)
+var scrubbers = []struct {
+	pattern     *regexp.Regexp
+	replacement []byte
+}{
+	{regexp.MustCompile(`<password>(.*)</password>`), []byte(`<password>********</password>`)},
+	{regexp.MustCompile(`(api_token=)[^&\s]+`), []byte(`${1}********`)},
+	{regexp.MustCompile(`(Authorization: Bearer )\S+`), []byte(`${1}********`)},
+	{regexp.MustCompile(`("(?:access_token|id_token|subject_token|actor_token|token)"\s*:\s*")[^"]+`), []byte(`${1}********`)},
+}
 
 func SetProvider(p Provider) {
 	if currentProvider != nil {
@@ -57,5 +65,8 @@ func Flush() {
 }
 
 func Scrub(in []byte) []byte {
-	return scrubPassword.ReplaceAll(in, []byte(`<password>********</password>`))
+	for _, s := range scrubbers {
+		in = s.pattern.ReplaceAll(in, s.replacement)
+	}
+	return in
 }

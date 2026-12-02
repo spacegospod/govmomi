@@ -5683,6 +5683,7 @@ The request method (-X) defaults to GET. When set to POST, PUT or PATCH, a reque
 
 Examples:
   govc session.login -u root:password@host # Creates a cached session in ~/.govmomi/sessions
+  GOVC_API_TOKEN=~/vcf-api-token govc session.login -u host # Login using a VCF SSO API token
   govc session.ls -u root@host # Use the cached session with another command
   ticket=$(govc session.login -u root@host -clone)
   govc session.login -u root@host -ticket $ticket

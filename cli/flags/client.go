@@ -24,6 +24,7 @@ import (
 	"github.com/vmware/govmomi/session/cache"
 	"github.com/vmware/govmomi/session/keepalive"
 	"github.com/vmware/govmomi/vapi/rest"
+	"github.com/vmware/govmomi/vcfsso"
 	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/soap"
 )
@@ -41,6 +42,12 @@ const (
 	envVimVersion    = "GOVC_VIM_VERSION"
 	envTLSCaCerts    = "GOVC_TLS_CA_CERTS"
 	envTLSKnownHosts = "GOVC_TLS_KNOWN_HOSTS"
+)
+
+const (
+	envAPIToken       = "GOVC_API_TOKEN"
+	envIDBroker       = "GOVC_IDENTITY_BROKER"
+	envIDBrokerTenant = "GOVC_IDENTITY_BROKER_TENANT"
 )
 
 const cDescr = "ESX or vCenter URL"
@@ -62,6 +69,11 @@ type ClientFlag struct {
 	client        *vim25.Client
 	restClient    *rest.Client
 	Session       cache.Session
+
+	apiToken       string
+	idBroker       string
+	idBrokerTenant string
+	apiTokenClient *vcfsso.Client
 }
 
 var (
@@ -116,6 +128,9 @@ func (flag *ClientFlag) Register(ctx context.Context, f *flag.FlagSet) {
 		{
 			flag.username = os.Getenv(envUsername)
 			flag.password = os.Getenv(envPassword)
+			flag.apiToken = os.Getenv(envAPIToken)
+			flag.idBroker = os.Getenv(envIDBroker)
+			flag.idBrokerTenant = os.Getenv(envIDBrokerTenant)
 		}
 
 		{
@@ -207,6 +222,13 @@ func (flag *ClientFlag) Process(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		flag.apiToken, err = session.Secret(flag.apiToken)
+		if err != nil {
+			return err
+		}
+		if flag.apiToken != "" {
+			flag.useAPIToken()
+		}
 
 		// Override username if set
 		if flag.username != "" {
@@ -237,6 +259,27 @@ func (flag *ClientFlag) Process(ctx context.Context) error {
 
 		return nil
 	})
+}
+
+func (flag *ClientFlag) useAPIToken() {
+	if flag.idBroker != "" {
+		flag.apiTokenClient = vcfsso.NewClientWithIdentityBroker(flag.apiToken, flag.idBroker, flag.idBrokerTenant)
+	} else {
+		flag.apiTokenClient = vcfsso.NewClient(flag.apiToken)
+	}
+	flag.Session.LoginSOAP = flag.loginByAPIToken
+	flag.Session.LoginREST = flag.apiTokenClient.LoginREST
+}
+
+func (flag *ClientFlag) loginByAPIToken(ctx context.Context, c *vim25.Client) error {
+	if c.Version == vim25.Version {
+		_ = c.UseServiceVersion()
+	}
+	return flag.apiTokenClient.LoginVIM(ctx, c)
+}
+
+func (flag *ClientFlag) APITokenClient() *vcfsso.Client {
+	return flag.apiTokenClient
 }
 
 func (flag *ClientFlag) ConfigureTLS(sc *soap.Client) error {
