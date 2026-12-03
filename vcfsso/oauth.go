@@ -25,45 +25,12 @@ const (
 	grantTypeAPIToken = "urn:custom:vcf:params:oauth:grant-type:api-token"
 )
 
-type configuration struct {
-	Issuer                  string `json:"issuer,omitempty"`
-	TokenEndpoint           string `json:"token_endpoint"`
-	IWAAuthenticateEndpoint string `json:"iwa_authenticate_endpoint,omitempty"`
-}
-
 type oauthToken struct {
 	AccessToken string `json:"access_token"`
 	IDToken     string `json:"id_token,omitempty"`
 	TokenType   string `json:"token_type,omitempty"`
 	Scope       string `json:"scope,omitempty"`
 	ExpiresIn   int    `json:"expires_in,omitempty"`
-}
-
-func buildDiscoveryURL(host, tenant string) *url.URL {
-	if tenant == "" {
-		tenant = DefaultTenant
-	}
-	return &url.URL{
-		Scheme: "https",
-		Host:   host,
-		Path:   "/acs/t/" + tenant + "/.well-known/openid-configuration",
-	}
-}
-
-func discoverIdentityProvider(ctx context.Context, c *soap.Client, discoveryURL *url.URL) (*configuration, error) {
-	req, err := http.NewRequest(http.MethodGet, discoveryURL.String(), nil)
-	if err != nil {
-		return nil, err
-	}
-
-	var config configuration
-	if err := do(ctx, c, req, &config); err != nil {
-		return nil, err
-	}
-	if config.TokenEndpoint == "" {
-		return nil, fmt.Errorf("%s: no token_endpoint in discovery document", discoveryURL)
-	}
-	return &config, nil
 }
 
 func exchangeApiToken(ctx context.Context, c *soap.Client, tokenEndpoint, apiToken string) (*oauthToken, error) {

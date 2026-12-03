@@ -7,11 +7,20 @@ package vcfsso
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
 
 	"github.com/vmware/govmomi/vapi/rest"
 	"github.com/vmware/govmomi/vapi/vcenter/identity"
 	"github.com/vmware/govmomi/vim25/soap"
 )
+
+type configuration struct {
+	Issuer                  string `json:"issuer,omitempty"`
+	TokenEndpoint           string `json:"token_endpoint"`
+	IWAAuthenticateEndpoint string `json:"iwa_authenticate_endpoint,omitempty"`
+}
 
 func discoverTokenEndpoint(ctx context.Context, sc *soap.Client, rc *rest.Client, identityBroker, tenant string) (string, error) {
 	if identityBroker != "" {
@@ -31,6 +40,33 @@ func discoverTokenEndpoint(ctx context.Context, sc *soap.Client, rc *rest.Client
 		return "", errors.New("vCenter has no default VCF SSO identity provider")
 	}
 	return p.OIDC.TokenEndpoint, nil
+}
+
+func buildDiscoveryURL(host, tenant string) *url.URL {
+	if tenant == "" {
+		tenant = DefaultTenant
+	}
+	return &url.URL{
+		Scheme: "https",
+		Host:   host,
+		Path:   "/acs/t/" + tenant + "/.well-known/openid-configuration",
+	}
+}
+
+func discoverIdentityProvider(ctx context.Context, c *soap.Client, discoveryURL *url.URL) (*configuration, error) {
+	req, err := http.NewRequest(http.MethodGet, discoveryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var config configuration
+	if err := do(ctx, c, req, &config); err != nil {
+		return nil, err
+	}
+	if config.TokenEndpoint == "" {
+		return nil, fmt.Errorf("%s: no token_endpoint in discovery document", discoveryURL)
+	}
+	return &config, nil
 }
 
 func defaultIdentityProvider(providers []identity.ProviderSummary) *identity.ProviderSummary {
