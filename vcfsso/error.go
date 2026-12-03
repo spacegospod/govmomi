@@ -4,8 +4,6 @@
 
 package vcfsso
 
-import "fmt"
-
 type Error struct {
 	StatusCode  int    `json:"-"`
 	Code        string `json:"error"`
@@ -14,12 +12,15 @@ type Error struct {
 }
 
 func (e *Error) Error() string {
-	msg := fmt.Sprintf("oauth2 error (HTTP %d): %s", e.StatusCode, e.Code)
+	msg := "failed to issue OAuth2 access token."
 	if e.Description != "" {
-		msg += ": " + e.Description
+		msg += " " + e.Description
+	}
+	if e.Code != "" {
+		msg += " Error code: " + e.Code
 	}
 	if e.URI != "" {
-		msg += " (" + e.URI + ")"
+		msg += " More information about this error can be seen at: " + e.URI
 	}
 	return msg
 }

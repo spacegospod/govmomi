@@ -6,6 +6,7 @@ package vcfsso
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -60,7 +61,13 @@ func discoverIdentityProvider(ctx context.Context, c *soap.Client, discoveryURL 
 	}
 
 	var config configuration
-	if err := do(ctx, c, req, &config); err != nil {
+	err = c.Do(ctx, req, func(res *http.Response) error {
+		if res.StatusCode != http.StatusOK {
+			return fmt.Errorf("response status code does not indicate success: %s", res.Status)
+		}
+		return json.NewDecoder(res.Body).Decode(&config)
+	})
+	if err != nil {
 		return nil, err
 	}
 	if config.TokenEndpoint == "" {

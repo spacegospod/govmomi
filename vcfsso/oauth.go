@@ -5,7 +5,6 @@
 package vcfsso
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -46,7 +45,21 @@ func exchangeApiToken(ctx context.Context, c *soap.Client, tokenEndpoint, apiTok
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	var token oauthToken
-	if err := do(ctx, c, req, &token); err != nil {
+	err = c.Do(ctx, req, func(res *http.Response) error {
+		if res.StatusCode != http.StatusOK {
+			body, err := io.ReadAll(res.Body)
+			if err != nil {
+				return err
+			}
+			oauthErr := Error{StatusCode: res.StatusCode}
+			if err := json.Unmarshal(body, &oauthErr); err != nil {
+				return fmt.Errorf("unexpected error format - HTTP code: [%d] body: '%s'", res.StatusCode, body)
+			}
+			return &oauthErr
+		}
+		return json.NewDecoder(res.Body).Decode(&token)
+	})
+	if err != nil {
 		return nil, err
 	}
 	if token.AccessToken == "" {
@@ -62,7 +75,6 @@ func exchangeApiToken(ctx context.Context, c *soap.Client, tokenEndpoint, apiTok
 }
 
 type overflowClaims struct {
-	Issuer   string `json:"iss"`
 	Overflow string `json:"ovl"`
 }
 
@@ -86,16 +98,22 @@ func expandAccessToken(ctx context.Context, c *soap.Client, accessToken string) 
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 
-	var res struct {
+	var expanded struct {
 		Token string `json:"token"`
 	}
-	if err := do(ctx, c, req, &res); err != nil {
+	err = c.Do(ctx, req, func(res *http.Response) error {
+		if res.StatusCode != http.StatusOK {
+			return fmt.Errorf("response status code does not indicate success: %s", res.Status)
+		}
+		return json.NewDecoder(res.Body).Decode(&expanded)
+	})
+	if err != nil {
 		return "", err
 	}
-	if res.Token == "" {
+	if expanded.Token == "" {
 		return "", fmt.Errorf("%s: no token in response", u.Redacted())
 	}
-	return res.Token, nil
+	return expanded.Token, nil
 }
 
 func parseClaims(jwt string) (*overflowClaims, error) {
@@ -122,43 +140,6 @@ func getOverflowURL(claims *overflowClaims) (*url.URL, error) {
 		return nil, fmt.Errorf("invalid ovl claim: %w", err)
 	}
 
-	issuer, err := url.Parse(claims.Issuer)
-	if err != nil || claims.Issuer == "" {
-		return nil, fmt.Errorf("invalid iss claim %q", claims.Issuer)
-	}
-
-	overflowPort, issuerPort := u.Port(), issuer.Port()
-	if overflowPort == "" {
-		overflowPort = "443"
-	}
-	if issuerPort == "" {
-		issuerPort = "443"
-	}
-
-	sameHost := strings.EqualFold(u.Hostname(), issuer.Hostname()) && overflowPort == issuerPort
-	if u.Scheme != "https" || !sameHost {
-		return nil, fmt.Errorf("ovl claim %q is not an https URL on issuer host %q", claims.Overflow, issuer.Host)
-	}
-
 	u.RawQuery = "format=jwt"
 	return u, nil
-}
-
-func do(ctx context.Context, c *soap.Client, req *http.Request, dst any) error {
-	return c.Do(ctx, req, func(res *http.Response) error {
-		if res.StatusCode == http.StatusOK {
-			return json.NewDecoder(res.Body).Decode(dst)
-		}
-
-		body, _ := io.ReadAll(io.LimitReader(res.Body, 1024))
-
-		oauthErr := Error{StatusCode: res.StatusCode}
-		if json.Unmarshal(body, &oauthErr) == nil && oauthErr.Code != "" {
-			return &oauthErr
-		}
-
-		u := *req.URL
-		u.RawQuery = ""
-		return fmt.Errorf("%s %s: %s: %s", req.Method, u.Redacted(), res.Status, bytes.TrimSpace(body))
-	})
 }
