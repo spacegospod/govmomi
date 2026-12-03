@@ -18,7 +18,7 @@ import (
 	"github.com/vmware/govmomi/vim25/soap"
 )
 
-const expiryMargin = 30 * time.Second
+const maxRefreshOffset = 15 * time.Minute
 
 type Client struct {
 	apiToken       string
@@ -29,9 +29,7 @@ type Client struct {
 	mu            sync.Mutex
 	tokenEndpoint string
 	access        *oauthToken
-	accessExpiry  time.Time
-	saml          string
-	samlExpiry    time.Time
+	refreshAt     time.Time
 }
 
 func NewClient(apiToken string) *Client {
@@ -66,46 +64,45 @@ func (c *Client) LoginSSOAdmin(ctx context.Context, sc *ssoadmin.Client) error {
 }
 
 func (c *Client) login(ctx context.Context, sc *soap.Client, login func(*sts.Signer) error) error {
-	signer, err := c.createSigner(ctx, sc)
-	if err != nil {
-		return err
-	}
-	if err := login(signer); err != nil {
-		c.clearCache()
-		return err
-	}
-	return nil
-}
-
-func (c *Client) createSigner(ctx context.Context, sc *soap.Client) (*sts.Signer, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.saml != "" && c.now().Before(c.samlExpiry) {
-		return &sts.Signer{Token: c.saml}, nil
-	}
-
 	rc := &rest.Client{Client: sc.NewServiceClient(rest.Path, "")}
 
 	access, err := c.getAccessToken(ctx, sc, rc)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	issued := c.now()
-	saml, expiresIn, err := exchangeForSAML(ctx, rc, access)
+	saml, _, err := exchangeForSAML(ctx, rc, access)
 	if err != nil {
-		return nil, fmt.Errorf("saml exchange: %w", err)
+		return fmt.Errorf("saml exchange: %w", err)
 	}
-	c.saml, c.samlExpiry = saml, getExpirationTime(issued, expiresIn)
-	return &sts.Signer{Token: saml}, nil
+	return login(&sts.Signer{Token: saml})
 }
 
 func (c *Client) getAccessToken(ctx context.Context, sc *soap.Client, rc *rest.Client) (*oauthToken, error) {
-	if c.access != nil && c.now().Before(c.accessExpiry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.access != nil && c.now().Before(c.refreshAt) {
 		return c.access, nil
 	}
 
+	token, err := c.issueAccessToken(ctx, sc, rc)
+	if err != nil {
+		if c.access != nil {
+			return c.access, nil
+		}
+		return nil, err
+	}
+
+	if token.ExpiresIn > 0 {
+		c.access, c.refreshAt = token, getRefreshTime(c.now(), token.ExpiresIn)
+	} else {
+		c.access, c.refreshAt = nil, time.Time{}
+	}
+	return token, nil
+}
+
+func (c *Client) issueAccessToken(ctx context.Context, sc *soap.Client, rc *rest.Client) (*oauthToken, error) {
 	if c.tokenEndpoint == "" {
 		endpoint, err := discoverTokenEndpoint(ctx, sc, rc, c.identityBroker, c.tenant)
 		if err != nil {
@@ -114,26 +111,15 @@ func (c *Client) getAccessToken(ctx context.Context, sc *soap.Client, rc *rest.C
 		c.tokenEndpoint = endpoint
 	}
 
-	issued := c.now()
 	token, err := exchangeApiToken(ctx, sc, c.tokenEndpoint, c.apiToken)
 	if err != nil {
 		return nil, fmt.Errorf("api token: %w", err)
 	}
-	c.access, c.accessExpiry = token, getExpirationTime(issued, token.ExpiresIn)
 	return token, nil
 }
 
-func (c *Client) clearCache() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.access, c.accessExpiry = nil, time.Time{}
-	c.saml, c.samlExpiry = "", time.Time{}
-}
-
-func getExpirationTime(issued time.Time, expiresIn int) time.Time {
+func getRefreshTime(received time.Time, expiresIn int) time.Time {
 	lifetime := time.Duration(expiresIn) * time.Second
-	if lifetime <= expiryMargin {
-		return time.Time{}
-	}
-	return issued.Add(lifetime - expiryMargin)
+	offset := min(maxRefreshOffset, lifetime/2)
+	return received.Add(lifetime - offset)
 }
