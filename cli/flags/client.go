@@ -267,15 +267,8 @@ func (flag *ClientFlag) useAPIToken() {
 	} else {
 		flag.apiTokenClient = vcfsso.NewClient(flag.apiToken)
 	}
-	flag.Session.LoginSOAP = flag.loginByAPIToken
+	flag.Session.LoginSOAP = flag.apiTokenClient.LoginVIM
 	flag.Session.LoginREST = flag.apiTokenClient.LoginREST
-}
-
-func (flag *ClientFlag) loginByAPIToken(ctx context.Context, c *vim25.Client) error {
-	if c.Version == vim25.Version {
-		_ = c.UseServiceVersion()
-	}
-	return flag.apiTokenClient.LoginVIM(ctx, c)
 }
 
 func (flag *ClientFlag) APITokenClient() *vcfsso.Client {
