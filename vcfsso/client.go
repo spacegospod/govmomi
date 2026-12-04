@@ -24,7 +24,6 @@ type Client struct {
 	apiToken       string
 	identityBroker string
 	tenant         string
-	now            func() time.Time
 
 	mu            sync.Mutex
 	tokenEndpoint string
@@ -33,7 +32,7 @@ type Client struct {
 }
 
 func NewClient(apiToken string) *Client {
-	return &Client{apiToken: apiToken, now: time.Now}
+	return &Client{apiToken: apiToken}
 }
 
 func NewClientWithIdentityBroker(apiToken, host, tenant string) *Client {
@@ -82,7 +81,7 @@ func (c *Client) getAccessToken(ctx context.Context, sc *soap.Client, rc *rest.C
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.access != nil && c.now().Before(c.refreshAt) {
+	if c.access != nil && time.Now().Before(c.refreshAt) {
 		return c.access, nil
 	}
 
@@ -95,7 +94,7 @@ func (c *Client) getAccessToken(ctx context.Context, sc *soap.Client, rc *rest.C
 	}
 
 	if token.ExpiresIn > 0 {
-		c.access, c.refreshAt = token, getRefreshTime(c.now(), token.ExpiresIn)
+		c.access, c.refreshAt = token, getRefreshTime(time.Now(), token.ExpiresIn)
 	} else {
 		c.access, c.refreshAt = nil, time.Time{}
 	}
