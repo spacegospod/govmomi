@@ -210,6 +210,9 @@ type Decoder struct {
 	needClose      bool
 	toClose        Name
 	nextToken      Token
+	curStart       StartElement
+	curEnd         EndElement
+	curChar        CharData
 	nextByte       int
 	ns             map[string]string
 	err            error
@@ -276,13 +279,18 @@ func NewTokenDecoder(t TokenReader) *Decoder {
 // If Token encounters an unrecognized name space prefix,
 // it uses the prefix as the Space rather than report an error.
 func (d *Decoder) Token() (Token, error) {
+	t, err := d.next()
+	return d.unbox(t), err
+}
+
+func (d *Decoder) next() (Token, error) {
 	var t Token
 	var err error
 	if d.stk != nil && d.stk.kind == stkEOF {
 		return nil, io.EOF
 	}
 	if d.nextToken != nil {
-		t = d.nextToken
+		t = d.store(d.nextToken)
 		d.nextToken = nil
 	} else {
 		if t, err = d.rawToken(); t == nil && err != nil {
@@ -296,13 +304,14 @@ func (d *Decoder) Token() (Token, error) {
 		err = nil
 	}
 	if !d.Strict {
-		if t1, ok := d.autoClose(t); ok {
-			d.nextToken = t
-			t = t1
+		v := d.unbox(t)
+		if t1, ok := d.autoClose(v); ok {
+			d.nextToken = v
+			t = d.store(t1)
 		}
 	}
 	switch t1 := t.(type) {
-	case StartElement:
+	case *StartElement:
 		// In XML name spaces, the translations listed in the
 		// attributes apply to the element name and
 		// to the other attribute names, so process
@@ -326,15 +335,46 @@ func (d *Decoder) Token() (Token, error) {
 		for i := range t1.Attr {
 			d.translate(&t1.Attr[i].Name, false)
 		}
-		t = t1
 
-	case EndElement:
-		if !d.popElement(&t1) {
+	case *EndElement:
+		if !d.popElement(t1) {
 			return nil, d.err
 		}
-		t = t1
 	}
 	return t, err
+}
+
+func (d *Decoder) store(t Token) Token {
+	switch t := t.(type) {
+	case StartElement:
+		d.curStart = t
+		return &d.curStart
+	case EndElement:
+		d.curEnd = t
+		return &d.curEnd
+	case CharData:
+		d.curChar = t
+		return &d.curChar
+	}
+	return t
+}
+
+func (d *Decoder) unbox(t Token) Token {
+	switch t := t.(type) {
+	case *StartElement:
+		if t == &d.curStart {
+			return *t
+		}
+	case *EndElement:
+		if t == &d.curEnd {
+			return *t
+		}
+	case *CharData:
+		if t == &d.curChar {
+			return *t
+		}
+	}
+	return t
 }
 
 const (
@@ -549,12 +589,14 @@ func (d *Decoder) RawToken() (Token, error) {
 	if d.unmarshalDepth > 0 {
 		return nil, errRawToken
 	}
-	return d.rawToken()
+	t, err := d.rawToken()
+	return d.unbox(t), err
 }
 
 func (d *Decoder) rawToken() (Token, error) {
 	if d.t != nil {
-		return d.t.Token()
+		t, err := d.t.Token()
+		return d.store(t), err
 	}
 	if d.err != nil {
 		return nil, d.err
@@ -564,7 +606,8 @@ func (d *Decoder) rawToken() (Token, error) {
 		// we returned just the StartElement half.
 		// Return the EndElement half now.
 		d.needClose = false
-		return EndElement{d.toClose}, nil
+		d.curEnd = EndElement{d.toClose}
+		return &d.curEnd, nil
 	}
 
 	b, ok := d.getc()
@@ -579,7 +622,8 @@ func (d *Decoder) rawToken() (Token, error) {
 		if data == nil {
 			return nil, d.err
 		}
-		return CharData(data), nil
+		d.curChar = CharData(data)
+		return &d.curChar, nil
 	}
 
 	if b, ok = d.mustgetc(); !ok {
@@ -603,7 +647,8 @@ func (d *Decoder) rawToken() (Token, error) {
 			d.err = d.syntaxError("invalid characters between </" + name.Local + " and >")
 			return nil, d.err
 		}
-		return EndElement{name}, nil
+		d.curEnd = EndElement{name}
+		return &d.curEnd, nil
 
 	case '?':
 		// <?: Processing instruction.
@@ -709,7 +754,8 @@ func (d *Decoder) rawToken() (Token, error) {
 			if data == nil {
 				return nil, d.err
 			}
-			return CharData(data), nil
+			d.curChar = CharData(data)
+			return &d.curChar, nil
 		}
 
 		// Probably a directive: <!DOCTYPE ...>, <!ENTITY ...>, etc.
@@ -851,7 +897,8 @@ func (d *Decoder) rawToken() (Token, error) {
 		d.needClose = true
 		d.toClose = name
 	}
-	return StartElement{name, attr}, nil
+	d.curStart = StartElement{name, attr}
+	return &d.curStart, nil
 }
 
 func (d *Decoder) attrval() []byte {

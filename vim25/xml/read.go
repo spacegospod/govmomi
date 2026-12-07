@@ -553,29 +553,31 @@ func (d *Decoder) unmarshal(val reflect.Value, start *StartElement, depth int) e
 
 	// Find end element.
 	// Process sub-elements along the way.
+	var child StartElement
 Loop:
 	for {
 		var savedOffset int
 		if saveXML.IsValid() {
 			savedOffset = d.savedOffset()
 		}
-		tok, err := d.Token()
+		tok, err := d.next()
 		if err != nil {
 			return err
 		}
 		switch t := tok.(type) {
-		case StartElement:
+		case *StartElement:
+			child = *t
 			consumed := false
 			if sv.IsValid() {
 				// unmarshalPath can call unmarshal, so we need to pass the depth through so that
 				// we can continue to enforce the maximum recursion limit.
-				consumed, err = d.unmarshalPath(tinfo, sv, nil, &t, depth)
+				consumed, err = d.unmarshalPath(tinfo, sv, nil, &child, depth)
 				if err != nil {
 					return err
 				}
 				if !consumed && saveAny.IsValid() {
 					consumed = true
-					if err := d.unmarshal(saveAny, &t, depth+1); err != nil {
+					if err := d.unmarshal(saveAny, &child, depth+1); err != nil {
 						return err
 					}
 				}
@@ -586,7 +588,7 @@ Loop:
 				}
 			}
 
-		case EndElement:
+		case *EndElement:
 			if saveXML.IsValid() {
 				saveXMLData = d.saved.Bytes()[saveXMLIndex:savedOffset]
 				if saveXMLIndex == 0 {
@@ -595,9 +597,9 @@ Loop:
 			}
 			break Loop
 
-		case CharData:
+		case *CharData:
 			if saveData.IsValid() {
-				data = append(data, t...)
+				data = append(data, *t...)
 			}
 
 		case Comment:
@@ -811,14 +813,14 @@ Loop:
 func (d *Decoder) Skip() error {
 	var depth int64
 	for {
-		tok, err := d.Token()
+		tok, err := d.next()
 		if err != nil {
 			return err
 		}
 		switch tok.(type) {
-		case StartElement:
+		case *StartElement:
 			depth++
-		case EndElement:
+		case *EndElement:
 			if depth == 0 {
 				return nil
 			}
